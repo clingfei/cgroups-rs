@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::str::FromStr;
 
+use log::warn;
 use oci_spec::runtime::{
     LinuxBlockIo, LinuxCpu, LinuxDeviceCgroup, LinuxHugepageLimit, LinuxMemory, LinuxNetwork,
     LinuxPids, LinuxResources,
@@ -155,12 +156,33 @@ impl FsManager {
             }
         }
 
+        // Ignore the burst where the cgroup has none, rather than failing the
+        // whole update: it needs Linux 5.14 or later and, on cgroup v2, the
+        // cpu controller enabled.
+        let mut burst = linux_cpu.burst();
+        if burst.is_some() && !controller.cfs_burst_supported()? {
+            warn!(
+                "CPU burst is unavailable in {}, ignoring it",
+                controller.path().display()
+            );
+            burst = None;
+        }
+
+        let (early_burst, late_burst) = controller.split_cfs_burst(linux_cpu.quota(), burst)?;
+        if let Some(burst) = early_burst {
+            controller.set_cfs_burst(burst)?;
+        }
+
         if let Some(quota) = linux_cpu.quota() {
             controller.set_cfs_quota(quota)?;
         }
 
         if let Some(period) = linux_cpu.period() {
             controller.set_cfs_period(period)?;
+        }
+
+        if let Some(burst) = late_burst {
+            controller.set_cfs_burst(burst)?;
         }
 
         if let Some(rt_runtime) = linux_cpu.realtime_runtime() {
@@ -1295,6 +1317,145 @@ mod tests {
             assert_eq!(period, 100000);
             assert_eq!(quota, 100000);
         })
+    }
+
+    #[test]
+    fn test_set_cpu_burst() {
+        let mut manager = new_manager();
+        let cpu = LinuxCpuBuilder::default().burst(10000u64).build().unwrap();
+        let burst_only = LinuxResourcesBuilder::default().cpu(cpu).build().unwrap();
+
+        // Before add_proc creates the cgroup, a burst-only update must fail.
+        let err = manager.set(&burst_only).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Cgroupfs(e) if matches!(e.kind(), FsErrorKind::ReadFailed(_))
+        ));
+
+        let mut child = spawn_sleep_inf();
+        manager
+            .add_proc(CgroupPid {
+                pid: child.id() as u64,
+            })
+            .unwrap();
+
+        manager.set(&burst_only).unwrap();
+        let controller: &CpuController = manager.controller().unwrap();
+        // An existing cgroup without a burst file ignores the request.
+        let supported = controller.cfs_burst_supported().unwrap();
+        if supported {
+            assert_eq!(controller.cfs_burst().unwrap(), 10000);
+        }
+
+        // Lowering the quota below the old burst fails if the quota is
+        // written first, and raising the burst above the old quota fails if
+        // the burst is.
+        for (quota, burst) in [(50000i64, 50000u64), (20000, 10000), (50000, 40000)] {
+            let linux_cpu = LinuxCpuBuilder::default()
+                .quota(quota)
+                .burst(burst)
+                .build()
+                .unwrap();
+            let linux_resources = LinuxResourcesBuilder::default()
+                .cpu(linux_cpu)
+                .build()
+                .unwrap();
+            manager.set(&linux_resources).unwrap();
+
+            let controller: &CpuController = manager.controller().unwrap();
+            assert_eq!(controller.cfs_quota().unwrap(), quota);
+            if supported {
+                assert_eq!(controller.cfs_burst().unwrap(), burst);
+            }
+        }
+
+        manager.destroy().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn test_set_cpu_burst_failures() {
+        fn assert_rejected_write(err: FsError, file: &str) {
+            assert!(
+                matches!(err.kind(), FsErrorKind::WriteFailed(name, _) if name == file),
+                "expected a write failure on {}, got {:?}",
+                file,
+                err
+            );
+            let cause = std::error::Error::source(&err)
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap();
+            assert_eq!(cause.raw_os_error(), Some(libc::EINVAL));
+        }
+
+        let mut manager = new_manager();
+        manager.create_cgroups().unwrap();
+        let controller: &CpuController = manager.controller().unwrap();
+        if !controller.cfs_burst_supported().unwrap() {
+            eprintln!("skipping test_set_cpu_burst_failures: CPU burst unavailable");
+            manager.destroy().unwrap();
+            return;
+        }
+
+        let period = controller.cfs_period().unwrap();
+        let (quota_file, burst_file, period_file) = if manager.v2() {
+            ("cpu.max", "cpu.max.burst", "cpu.max")
+        } else {
+            ("cpu.cfs_quota_us", "cpu.cfs_burst_us", "cpu.cfs_period_us")
+        };
+        let mut check_failure = |cpu: LinuxCpuBuilder, quota: i64, burst: u64| {
+            let controller: &CpuController = manager.controller().unwrap();
+            controller.set_cfs_quota(50000).unwrap();
+            controller.set_cfs_burst(10000).unwrap();
+
+            let resources = LinuxResourcesBuilder::default()
+                .cpu(cpu.build().unwrap())
+                .build()
+                .unwrap();
+            let err = manager.set(&resources).unwrap_err();
+            let controller: &CpuController = manager.controller().unwrap();
+            assert_eq!(controller.cfs_quota().unwrap(), quota);
+            assert_eq!(controller.cfs_burst().unwrap(), burst);
+            assert_eq!(controller.cfs_period().unwrap(), period);
+            match err {
+                Error::Cgroupfs(err) => err,
+                err => panic!("unexpected manager error: {:?}", err),
+            }
+        };
+
+        // Reject invalid pairs before either write, whether the burst fits
+        // the current quota or would have to wait for the new quota.
+        for burst in [40000u64, 80000] {
+            let cpu = LinuxCpuBuilder::default().quota(20000i64).burst(burst);
+            let err = check_failure(cpu, 50000, 10000);
+            assert_eq!(err.kind(), &FsErrorKind::InvalidOperation);
+        }
+
+        // With only one setting requested, the kernel checks it against the other.
+        for (cpu, file) in [
+            (LinuxCpuBuilder::default().quota(5000i64), quota_file),
+            (LinuxCpuBuilder::default().burst(80000u64), burst_file),
+        ] {
+            let err = check_failure(cpu, 50000, 10000);
+            assert_rejected_write(err, file);
+        }
+
+        // The early burst succeeds before the kernel rejects a quota below 1 ms.
+        let cpu = LinuxCpuBuilder::default().quota(500i64).burst(250u64);
+        let err = check_failure(cpu, 50000, 250);
+        assert_rejected_write(err, quota_file);
+
+        // The quota succeeds, but an invalid period stops the deferred burst.
+        let cpu = LinuxCpuBuilder::default()
+            .quota(100000i64)
+            .period(500u64)
+            .burst(80000u64);
+        let err = check_failure(cpu, 100000, 10000);
+        assert_rejected_write(err, period_file);
+
+        manager.destroy().unwrap();
     }
 
     #[test]
